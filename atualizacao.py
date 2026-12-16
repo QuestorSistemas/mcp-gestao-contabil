@@ -100,8 +100,145 @@ async def versao_publicada(forcar: bool = False) -> str | None:
     return versao
 
 
+# ---------------------------------------------------------------------------
+# Migração para a versão JavaScript (0.4.3 em diante)
+#
+# A versão JS virou a base única (25/11/2026). Ela é publicada como .mcpb no
+# release do GitHub e anunciada em versao.json na raiz do repositório. Esta
+# versão Python é a última: quando o versao.json existir, gc_atualizar oferece
+# a migração em vez da atualização de arquivos.
+# ---------------------------------------------------------------------------
+
+RAW_VERSAO_JS = f"https://raw.githubusercontent.com/{REPO}/main/versao.json"
+MCPB_URL = "https://github.com/{repo}/releases/download/{tag}/{arquivo}"
+
+
+async def versao_js() -> dict | None:
+    """{'versao', 'tag', 'mcpb'} da versão JS publicada, ou None (ainda não publicada / sem internet)."""
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as http:
+            resp = await http.get(RAW_VERSAO_JS)
+        if resp.status_code != 200:
+            return None
+        dados = resp.json()
+        versao = str(dados.get("versao") or "")
+        if not versao:
+            return None
+        return {"versao": versao, "tag": dados.get("tag") or f"v{versao}",
+                "mcpb": dados.get("mcpb") or f"questor-gestao-contabil-{versao}.mcpb"}
+    except Exception:
+        return None
+
+
+def _pasta_js() -> Path:
+    """Mesma pasta que o instalar.cmd / instalar.sh da versão JS usam."""
+    import os
+    import sys
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "Questor" / "gestao-contabil-mcp"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Questor" / "gestao-contabil-mcp"
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "questor" / "gestao-contabil-mcp"
+
+
+def _node() -> tuple[str | None, str]:
+    """Caminho do node (>= 18) ou (None, motivo)."""
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        return None, "Node.js não encontrado"
+    try:
+        v = subprocess.run([node, "-p", "process.versions.node"], capture_output=True, text=True, timeout=20).stdout.strip()
+        if int(v.split(".")[0]) < 18:
+            return None, f"Node.js {v} é antigo (precisa 18 ou mais novo)"
+    except Exception as e:
+        return None, f"não deu para checar o Node.js ({e})"
+    return node, ""
+
+
+def _tirar_senhas_do_env_antigo() -> None:
+    """Depois de migrar, a senha não fica mais em texto na pasta da versão Python."""
+    env = RAIZ / ".env"
+    if not env.exists():
+        return
+    linhas = env.read_text(encoding="utf-8").splitlines()
+    novas = [l for l in linhas if not re.match(r"\s*GC_(CONN_\w+_)?PASSWORD\s*=", l)]
+    if len(novas) != len(linhas):
+        novas.insert(0, f"# Senha removida na migração para a versão JS ({_pasta_js()}).")
+        env.write_text("\n".join(novas) + "\n", encoding="utf-8")
+
+
+async def migrar(versao_local: str, js: dict, confirmar: bool = False) -> dict:
+    """Troca esta instalação Python pela versão JS, aproveitando o .env."""
+    import subprocess
+    import zipfile
+
+    destino = _pasta_js()
+    node, motivo = _node()
+    if not node:
+        return {
+            "ok": False, "migracao_disponivel": True, "versao_nova": js["versao"],
+            "erro": f"{motivo}: a versão nova roda em Node.js.",
+            "o_que_fazer": [
+                "Claude Desktop: baixe e abra o arquivo .mcpb do GitHub da Questor (usa o Node do próprio app).",
+                "Claude Code / Codex: instale o Node.js LTS (https://nodejs.org) e rode gc_atualizar de novo.",
+            ],
+        }
+    if not confirmar:
+        return {
+            "ok": True, "atualizado": False, "previa": True, "migracao": True,
+            "versao_local": versao_local, "versao_nova": js["versao"],
+            "o_que_vai_acontecer": [
+                f"baixar {js['mcpb']} do release {js['tag']} em github.com/{REPO}",
+                f"instalar a versão nova em {destino}",
+                "levar o endereço, o usuário e a senha deste .env (a senha vai cifrada no Windows)",
+                "trocar o registro 'gestao-contabil' no Claude Code, no Codex e no Claude Desktop para a versão nova",
+                f"tirar a senha em texto do .env desta pasta ({RAIZ}); o resto fica como está",
+                "é preciso fechar e abrir o Claude / Codex depois",
+            ],
+            "para_confirmar": "chame de novo com confirmar=True",
+        }
+
+    url = MCPB_URL.format(repo=REPO, tag=js["tag"], arquivo=js["mcpb"])
+    try:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as http:
+            resp = await http.get(url)
+        if resp.status_code != 200:
+            return {"ok": False, "erro": f"Não deu para baixar {js['mcpb']} (HTTP {resp.status_code}). Nada foi alterado."}
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
+            if "instalar.js" not in z.namelist() or "server/index.js" not in z.namelist():
+                return {"ok": False, "erro": "O pacote baixado não tem o instalador. Nada foi alterado."}
+            destino.mkdir(parents=True, exist_ok=True)
+            z.extractall(destino)
+        if (RAIZ / ".env").exists() and not (destino / ".env").exists():
+            shutil.copy2(RAIZ / ".env", destino / ".env")
+        r = subprocess.run([node, str(destino / "instalar.js"), "--migrar"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=180)
+    except Exception as e:
+        return {"ok": False, "erro": f"Falha na migração: {e}"}
+
+    saida = (r.stdout + r.stderr).strip().splitlines()
+    if r.returncode != 0:
+        return {"ok": False, "erro": "O instalador da versão nova falhou.", "saida": saida[-15:]}
+    _tirar_senhas_do_env_antigo()
+    return {
+        "ok": True, "atualizado": True, "migracao": True, "de": versao_local, "para": js["versao"],
+        "instalado_em": str(destino), "saida": saida[-12:],
+        "proximo_passo": "Feche e abra o Claude / Codex para carregar a versão nova.",
+    }
+
+
 async def verificar(versao_local: str) -> dict:
     """Compara local com publicada. Não levanta exceção."""
+    js = await versao_js()
+    if js and e_mais_nova(js["versao"], versao_local):
+        return {
+            "verificado": True, "versao_local": versao_local, "versao_publicada": js["versao"],
+            "atualizacao_disponivel": True, "migracao_disponivel": True,
+            "como_atualizar": "use a ferramenta gc_atualizar (migra para a versão nova)",
+        }
     publicada = await versao_publicada()
     if publicada is None:
         return {"verificado": False, "motivo": "não foi possível consultar o GitHub", "versao_local": versao_local}
@@ -143,6 +280,10 @@ async def aplicar(versao_local: str, confirmar: bool = False) -> dict:
     A origem é fixa no código (REPO) — não aceita URL de fora, para que uma
     chamada não consiga apontar a atualização para outro lugar.
     """
+    js = await versao_js()
+    if js and e_mais_nova(js["versao"], versao_local):
+        return await migrar(versao_local, js, confirmar)
+
     r = await verificar(versao_local)
     if not r.get("verificado"):
         return {"ok": False, "erro": f"Não deu para consultar o GitHub ({r.get('motivo')}). Tente mais tarde."}

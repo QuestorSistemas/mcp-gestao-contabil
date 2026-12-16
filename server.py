@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.4.2-beta"
+__version__ = "0.4.3-beta"
 
 import asyncio
 
@@ -100,6 +100,8 @@ Login é AUTOMÁTICO — nunca chame gc_login manualmente. O cliente gerencia to
 - O resultado PDF/NHZ vem em base64 no campo "Data"
 - gc_processo_executar e gc_integracao_importar alteram dados: a primeira chamada devolve
   só uma prévia. Mostre a prévia ao usuário e só repita com confirmar=true se ele aprovar
+- Arquivo ou pasta como parâmetro de processo (importar SPED, XML, lote): passe o caminho LOCAL em
+  "arquivos" do gc_processo_executar, nunca em parametros_json. O Questor só aceita o conteúdo.
 """,
 )
 
@@ -162,6 +164,66 @@ async def _validar_params(action_name: str, params: dict, conexao: str) -> list[
         if p.get("Required") is True or str(p.get("Required", "")).lower() == "true"
     ]
     return [campo for campo in obrigatorios if campo not in params]
+
+
+_SUFIXO_PASTA = "_DIRABRIR"
+_LIMITE_ARQUIVOS = 100 * 1024 * 1024
+
+
+def _montar_arquivos(arquivos: Optional[str | dict]) -> tuple[dict, list[dict]]:
+    """
+    Parâmetros de arquivo/pasta com o CONTEÚDO, como a API do Questor exige.
+
+    Na API (ProcessoExecutar), parâmetro de arquivo leva {"filename", "data" (base64)}: o Questor grava na temp
+    do worker e troca pelo caminho de lá. Caminho (pasta, arquivo local ou só o nome) é recusado no Cloud desde a
+    #2376969. Pasta local vai em ZIP na chave "<parametro>_DIRABRIR", que o Questor extrai.
+    """
+    import io
+    import zipfile
+
+    if not arquivos:
+        return {}, []
+    mapa = _parse_json(arquivos, "arquivos") if isinstance(arquivos, str) else arquivos
+    if not isinstance(mapa, dict):
+        raise ValueError('arquivos deve ser um objeto {"<parâmetro>": "<caminho local>"}.')
+    campos: dict = {}
+    resumo: list[dict] = []
+    total = 0
+    for parametro, informado in mapa.items():
+        caminho = Path(str(informado or "").strip()).expanduser().resolve()
+        if not caminho.exists():
+            raise ValueError(f'arquivos.{parametro}: "{informado}" não existe neste computador.')
+        chave = parametro
+        if caminho.is_dir():
+            buf = io.BytesIO()
+            qtd = 0
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in sorted(caminho.rglob("*")):
+                    if f.is_file() and not f.is_symlink():
+                        z.write(f, f.relative_to(caminho).as_posix())
+                        qtd += 1
+            if not qtd:
+                raise ValueError(f'arquivos.{parametro}: a pasta "{informado}" está vazia.')
+            conteudo = buf.getvalue()
+            nome = f"{caminho.name or 'pasta'}.zip"
+            if not parametro.upper().endswith(_SUFIXO_PASTA):
+                chave = parametro + _SUFIXO_PASTA
+            tipo = f"pasta ({qtd} arquivos, enviada em ZIP)"
+        else:
+            conteudo = caminho.read_bytes()
+            nome = caminho.name
+            tipo = "arquivo"
+        total += len(conteudo)
+        if total > _LIMITE_ARQUIVOS:
+            raise ValueError(f"Os arquivos passam de {_LIMITE_ARQUIVOS // 1024 // 1024} MB. Envie em partes.")
+        campos[chave] = {"filename": nome, "data": _base64.b64encode(conteudo).decode("ascii")}
+        resumo.append({"parametro": parametro, "enviado_como": chave, "origem": str(caminho), "tipo": tipo,
+                       "nome": nome, "bytes": len(conteudo)})
+    return campos, resumo
+
+
+def _nome_base(chave: str) -> str:
+    return chave[: -len(_SUFIXO_PASTA)] if chave.upper().endswith(_SUFIXO_PASTA) else chave
 
 
 def _extrair_grids_resultado(resultado: dict) -> list[dict]:
@@ -718,6 +780,7 @@ async def gc_processo_executar(
     parametros_json: Optional[str | dict] = None,
     conexao: str = "default",
     confirmar: bool = False,
+    arquivos: Optional[str | dict] = None,
 ) -> dict:
     """
     Executa uma rotina (processo) do Questor Gestão Contábil.
@@ -733,14 +796,21 @@ async def gc_processo_executar(
     os mesmos parâmetros acrescentando o campo "dialogs" retornado, preenchendo
     "Resposta" com "0" (SIM) ou "1" (NÃO) em cada dialog.
 
-    Importação NFe:  '{"pNomeArquivo": "nfe.xml"}'
-    Importação ZIP:  '{"pNomePasta_DIRABRIR": {"FileName": "lote.zip", "Data": "<b64>"}}'
+    arquivos:        parâmetros de ARQUIVO ou PASTA, com o caminho LOCAL:
+                     {"pCaminhoArquivo": "C:/SPED/efd.txt"} ou {"pNomePasta": "C:/XML/lote"}.
+                     O MCP lê o arquivo (pasta vai em ZIP) e envia o conteúdo. NUNCA ponha caminho
+                     em parametros_json: o Questor recusa ("aponta para um arquivo ou pasta do servidor").
+
+    Importação SPED: parametros_json={...empresa, período...}, arquivos={"pCaminhoArquivo": "C:/SPED/efd.txt"}
+    Importação XML:  arquivos={"pNomePasta": "C:/XML/lote"}
     """
-    body = _parse_json(parametros_json, "parametros_json") or {}
+    params = _parse_json(parametros_json, "parametros_json") or {}
+    campos_arquivo, resumo_arquivos = _montar_arquivos(arquivos)
+    body = {**params, **campos_arquivo}
 
     # Se já contém "dialogs", é uma resposta a confirmação — pula validação de obrigatórios
     if "dialogs" not in body:
-        ausentes = await _validar_params(action_name, body, conexao)
+        ausentes = await _validar_params(action_name, {_nome_base(k): v for k, v in body.items()}, conexao)
         if ausentes:
             return {
                 "erro": "Parâmetros obrigatórios ausentes",
@@ -753,7 +823,8 @@ async def gc_processo_executar(
             return _previa(
                 "gc_processo_executar",
                 f"Executar a rotina '{action_name}' na conexão '{conexao}'.",
-                {"action_name": action_name, "parametros": body},
+                {"action_name": action_name, "parametros": params,
+                 **({"arquivos": resumo_arquivos} if resumo_arquivos else {})},
             )
 
     result = await get_client(conexao).post(
@@ -782,13 +853,13 @@ async def gc_processo_executar(
                 "Resposta": "__PREENCHER_0_SIM_1_NAO__",
             })
 
-        params_originais = {k: v for k, v in body.items() if k != "dialogs"}
+        params_originais = {k: v for k, v in params.items() if k != "dialogs"}
 
         return {
             "confirmacao_pendente": True,
             "dialogs": mensagens,
             "como_responder": (
-                "Reenvie gc_processo_executar com os mesmos parâmetros + campo 'dialogs'. "
+                "Reenvie gc_processo_executar com os mesmos parâmetros (e os mesmos 'arquivos') + campo 'dialogs'. "
                 "Preencha 'Resposta' com '0' (SIM) ou '1' (NÃO) em cada dialog."
             ),
             "exemplo_body": {**params_originais, "dialogs": dialogs_resposta},
